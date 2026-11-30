@@ -136,9 +136,53 @@ Logs: `gcloud run services logs read readly-api --region=$REGION` or Console →
 - **readly-admin:** set its API URL in `.env.local` to the Cloud Run URL and restart it.
 - ngrok is no longer needed.
 
+## 8. Audiobooks and profile pictures (Cloud Storage)
+
+Audio files and profile pictures are stored in a private Cloud Storage bucket (not the database).
+Browsers upload and stream them directly from the bucket using short-lived signed links.
+
+In the Console:
+
+1. **Cloud Storage → Buckets → Create**. Name e.g. `upheld-arena-411617-readly-files`, location type
+   **Region → europe-west4**, keep **Prevent public access** on → **Create**.
+2. Open the bucket → **Permissions → Grant access**: principal
+   `PROJECT_NUMBER-compute@developer.gserviceaccount.com` (the account Cloud Run runs as), role
+   **Storage Object Admin** → Save.
+3. **IAM & Admin → Service accounts** → click that same compute account → **Permissions → Grant access**:
+   principal = the same account, role **Service Account Token Creator** → Save. (This lets the API
+   sign the upload/download links.)
+4. Allow the admin and reader sites to upload/stream: open **Cloud Shell** (`>_` at the top right) and run:
+
+   ```bash
+   cat > cors.json <<'JSON'
+   [{"origin": ["https://readly-wuts.vercel.app", "http://localhost:3000", "http://localhost:3001"],
+     "method": ["GET", "HEAD", "PUT"],
+     "responseHeader": ["Content-Type", "Content-Range", "Accept-Ranges", "Content-Length"],
+     "maxAgeSeconds": 3600}]
+   JSON
+   gcloud storage buckets update gs://upheld-arena-411617-readly-files --cors-file=cors.json
+   ```
+
+   Add your admin's address to `origin` too once it is hosted.
+5. **Cloud Run → readly-api → Edit & deploy new revision → Variables & Secrets**: add
+   `BLOB_BUCKET` = `upheld-arena-411617-readly-files` → **Deploy**.
+
+## 9. Sign in with Google
+
+1. **APIs & Services → OAuth consent screen**: User type **External**, app name **Readly**, your support
+   email → save. Publish the app when you are ready for everyone to sign in.
+2. **APIs & Services → Credentials → Create credentials → OAuth client ID**: type **Web application**,
+   name `Readly web`. Under **Authorized JavaScript origins** add `https://readly-wuts.vercel.app`,
+   `http://localhost` and `http://localhost:3000`. No redirect URIs are needed → **Create**.
+3. Copy the **Client ID** (ends in `.apps.googleusercontent.com`; it is not secret).
+4. **Cloud Run → readly-api → Edit & deploy new revision**: add variable `GOOGLE_CLIENT_ID` = that ID → **Deploy**.
+
+The reader site reads the client ID from the API, so nothing changes on Vercel.
+
 ## Limits to know
 
-- **Uploads are limited to 32 MB per request on Cloud Run**, so EPUBs larger than that can't be
-  uploaded through the admin yet. Moving EPUBs and covers to Cloud Storage removes this limit.
+- **Uploads through the API are limited to 32 MB per request on Cloud Run**, so EPUBs larger than that
+  can't be uploaded through the admin yet. Audiobook chapters are not affected: they go straight to
+  Cloud Storage.
 - Cost is mainly the Cloud SQL instance (roughly USD 10–15/month for `db-f1-micro`); Cloud Run is
   usually within the free tier at low traffic.
