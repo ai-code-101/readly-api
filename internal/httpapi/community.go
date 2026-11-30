@@ -86,8 +86,46 @@ func (s *Server) listPosts(w http.ResponseWriter, r *http.Request) {
 	p, ps := pageParams(r)
 	q := r.URL.Query()
 	s.writePosts(w, r, store.PostFilter{
-		Viewer: viewerID(r), BookSlug: q.Get("book"), Username: q.Get("user"), Page: p, PageSize: ps,
+		Viewer: viewerID(r), BookSlug: q.Get("book"), Username: q.Get("user"), Sort: q.Get("sort"), Page: p, PageSize: ps,
 	})
+}
+
+type notificationView struct {
+	store.Notification
+	Actor authorView `json:"actor"`
+}
+
+// listNotifications returns the reader's recent community activity and unread count.
+func (s *Server) listNotifications(w http.ResponseWriter, r *http.Request) {
+	items, unread, err := s.store.ListNotifications(r.Context(), currentUser(r).ID, 50)
+	if err != nil {
+		s.storeError(w, r, err)
+		return
+	}
+	out := make([]notificationView, len(items))
+	for i, n := range items {
+		out[i] = notificationView{Notification: n, Actor: viewAuthor(n.Actor)}
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"items": out, "unread": unread})
+}
+
+func (s *Server) unreadNotifications(w http.ResponseWriter, r *http.Request) {
+	n, err := s.store.UnreadNotifications(r.Context(), currentUser(r).ID)
+	if err != nil {
+		s.storeError(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]int{"unread": n})
+}
+
+func (s *Server) readNotifications(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.MarkNotificationsRead(r.Context(), currentUser(r).ID); err != nil {
+		s.storeError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // getPost returns a post with its comments.

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Author is the public identity shown on posts and comments.
@@ -86,6 +87,7 @@ type PostFilter struct {
 	Username string
 	Status   string // admin: visible | hidden | deleted | "" (any but deleted); public lists always use visible
 	Admin    bool
+	Sort     string // "latest" (default) or "popular": most liked/discussed in the last 30 days
 	Page     int
 	PageSize int
 }
@@ -121,8 +123,12 @@ func (s *Store) ListPosts(ctx context.Context, f PostFilter) ([]Post, int, error
 	if f.Page < 1 {
 		f.Page = 1
 	}
+	order := "p.created_at DESC, p.id"
+	if f.Sort == "popular" {
+		order = "(p.created_at > now() - interval '30 days') DESC, p.like_count + 2 * p.comment_count DESC, p.created_at DESC, p.id"
+	}
 	limit, offset := arg(f.PageSize), arg((f.Page-1)*f.PageSize)
-	rows, err := s.pool.Query(ctx, postSelect+whereSQL+" ORDER BY p.created_at DESC, p.id LIMIT "+limit+" OFFSET "+offset, args...)
+	rows, err := s.pool.Query(ctx, postSelect+whereSQL+" ORDER BY "+order+" LIMIT "+limit+" OFFSET "+offset, args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -150,14 +156,20 @@ func (s *Store) GetPost(ctx context.Context, id, viewer string, admin bool) (*Po
 // CreatePost publishes a post, optionally about a (published) book.
 func (s *Store) CreatePost(ctx context.Context, userID, bookSlug, body string, spoiler bool) (*Post, error) {
 	var id string
-	err := s.pool.QueryRow(ctx, `
-		INSERT INTO posts (user_id, book_id, body, spoiler)
-		SELECT $1, b.id, $3, $4 FROM (SELECT NULL) x
-		LEFT JOIN books b ON b.slug = $2 AND b.status = 'published'
-		WHERE $2 = '' OR b.id IS NOT NULL
-		RETURNING id`, userID, bookSlug, body, spoiler).Scan(&id)
+	err := s.inTx(ctx, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, `
+			INSERT INTO posts (user_id, book_id, body, spoiler)
+			SELECT $1, b.id, $3, $4 FROM (SELECT NULL) x
+			LEFT JOIN books b ON b.slug = $2 AND b.status = 'published'
+			WHERE $2 = '' OR b.id IS NOT NULL
+			RETURNING id`, userID, bookSlug, body, spoiler).Scan(&id)
+		if err != nil {
+			return notFoundIfMissing(err)
+		}
+		return notifyMentions(ctx, tx, body, userID, id, nil)
+	})
 	if err != nil {
-		return nil, notFoundIfMissing(err)
+		return nil, err
 	}
 	return s.GetPost(ctx, id, userID, false)
 }
@@ -250,12 +262,33 @@ func recountComments(ctx context.Context, q querier, postID string) error {
 func (s *Store) CreateComment(ctx context.Context, postID, userID, body string) (*Comment, error) {
 	var id string
 	err := s.inTx(ctx, func(tx pgx.Tx) error {
+		var owner string
 		err := tx.QueryRow(ctx, `INSERT INTO comments (post_id, user_id, body)
-			SELECT id, $2, $3 FROM posts WHERE id = $1 AND status = 'visible' RETURNING id`, postID, userID, body).Scan(&id)
+			SELECT id, $2, $3 FROM posts WHERE id = $1 AND status = 'visible'
+			RETURNING id, (SELECT user_id::text FROM posts WHERE id = $1)`, postID, userID, body).Scan(&id, &owner)
 		if err != nil {
 			return notFoundIfMissing(err)
 		}
-		return recountComments(ctx, tx, postID)
+		if err := recountComments(ctx, tx, postID); err != nil {
+			return err
+		}
+		// The post's author hears about the comment; earlier commenters about the reply.
+		if err := notify(ctx, tx, "comment", userID, postID, &id, []string{owner}); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT DISTINCT user_id::text FROM comments
+			WHERE post_id = $1 AND status = 'visible' AND user_id::text <> $2 AND id <> $3`, postID, owner, id)
+		if err != nil {
+			return err
+		}
+		others, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		if err := notify(ctx, tx, "reply", userID, postID, &id, others); err != nil {
+			return err
+		}
+		return notifyMentions(ctx, tx, body, userID, postID, &id)
 	})
 	if err != nil {
 		return nil, err
@@ -304,7 +337,11 @@ func (s *Store) SetLike(ctx context.Context, target, id, userID string, like boo
 		}
 		var err error
 		if like {
-			_, err = tx.Exec(ctx, fmt.Sprintf(`INSERT INTO %s (%s, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, likes, col), id, userID)
+			var tag pgconn.CommandTag
+			tag, err = tx.Exec(ctx, fmt.Sprintf(`INSERT INTO %s (%s, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, likes, col), id, userID)
+			if err == nil && tag.RowsAffected() == 1 {
+				err = notifyLike(ctx, tx, target, id, userID)
+			}
 		} else {
 			_, err = tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE %s = $1 AND user_id = $2`, likes, col), id, userID)
 		}
@@ -315,6 +352,24 @@ func (s *Store) SetLike(ctx context.Context, target, id, userID string, like boo
 			WHERE id = $1 RETURNING like_count`, table, likes, col), id).Scan(&count)
 	})
 	return count, err
+}
+
+// notifyLike tells the author of a post or comment that userID liked it.
+func notifyLike(ctx context.Context, q querier, target, id, userID string) error {
+	var owner, postID string
+	var commentID *string
+	if target == "comment" {
+		cid := id
+		commentID = &cid
+		if err := q.QueryRow(ctx, `SELECT user_id::text, post_id::text FROM comments WHERE id = $1`, id).Scan(&owner, &postID); err != nil {
+			return err
+		}
+		return notify(ctx, q, "like_comment", userID, postID, commentID, []string{owner})
+	}
+	if err := q.QueryRow(ctx, `SELECT user_id::text FROM posts WHERE id = $1`, id).Scan(&owner); err != nil {
+		return err
+	}
+	return notify(ctx, q, "like_post", userID, id, nil, []string{owner})
 }
 
 // ---- rate limits -----------------------------------------------------------

@@ -466,3 +466,77 @@ func TestEmailPasswordAccounts(t *testing.T) {
 		t.Fatalf("brute force not limited: %d", code)
 	}
 }
+
+func TestNotificationsAndPopular(t *testing.T) {
+	_, call := newCommunityServer(t)
+	mk := func(sub, user string) *http.Client {
+		c := signIn(t, call, sub, user)
+		if code, _ := call(c, "PUT", "/api/v1/me/profile", `{"username":"`+user+`"}`); code != 200 {
+			t.Fatalf("profile %s: %d", user, code)
+		}
+		return c
+	}
+	ama, kofi, esi := mk("s-ama", "ama"), mk("s-kofi", "kofi"), mk("s-esi", "esi")
+
+	_, body := call(ama, "POST", "/api/v1/community/posts", `{"body":"Reading with @Kofi and @nobody_here tonight"}`)
+	post := field(t, body, "id")
+	_, body = call(ama, "POST", "/api/v1/community/posts", `{"body":"A quiet post"}`)
+	quiet := field(t, body, "id")
+
+	// Mention -> kofi.
+	if _, body := call(kofi, "GET", "/api/v1/me/notifications", ""); !strings.Contains(body, `"kind":"mention"`) || !strings.Contains(body, `"unread":1`) {
+		t.Fatalf("mention: %s", body)
+	}
+	// Comment -> ama (author); a later comment -> kofi as a reply.
+	call(kofi, "POST", "/api/v1/community/posts/"+post+"/comments", `{"body":"Count me in"}`)
+	call(esi, "POST", "/api/v1/community/posts/"+post+"/comments", `{"body":"Me too"}`)
+	// Likes notify once, never for your own posts.
+	call(kofi, "PUT", "/api/v1/community/posts/"+post+"/like", "")
+	call(kofi, "DELETE", "/api/v1/community/posts/"+post+"/like", "")
+	call(kofi, "PUT", "/api/v1/community/posts/"+post+"/like", "")
+	call(ama, "PUT", "/api/v1/community/posts/"+post+"/like", "")
+
+	_, body = call(ama, "GET", "/api/v1/me/notifications", "")
+	var got struct {
+		Items []struct {
+			Kind  string `json:"kind"`
+			Actor struct {
+				Username string `json:"username"`
+			} `json:"actor"`
+		} `json:"items"`
+		Unread int `json:"unread"`
+	}
+	if err := json.Unmarshal([]byte(body), &got); err != nil {
+		t.Fatal(err)
+	}
+	kinds := []string{}
+	for _, n := range got.Items {
+		kinds = append(kinds, n.Kind+":"+n.Actor.Username)
+	}
+	want := "like_post:kofi comment:esi comment:kofi"
+	if strings.Join(kinds, " ") != want || got.Unread != 3 {
+		t.Fatalf("ama's notifications = %v (unread %d), want %s", kinds, got.Unread, want)
+	}
+	if _, body := call(kofi, "GET", "/api/v1/me/notifications", ""); !strings.Contains(body, `"kind":"reply"`) {
+		t.Fatalf("reply notification: %s", body)
+	}
+	// Mark read.
+	if code, _ := call(ama, "POST", "/api/v1/me/notifications/read", ""); code != 204 {
+		t.Fatalf("mark read: %d", code)
+	}
+	if _, body := call(ama, "GET", "/api/v1/me/notifications/unread", ""); body != "{\"unread\":0}\n" {
+		t.Fatalf("unread after read: %s", body)
+	}
+
+	// Popular puts the liked, discussed post first; latest puts the newest first.
+	if _, body := call(esi, "GET", "/api/v1/community/posts?sort=popular", ""); strings.Index(body, post) > strings.Index(body, quiet) {
+		t.Fatalf("popular order: %s", body)
+	}
+	if _, body := call(esi, "GET", "/api/v1/community/posts", ""); strings.Index(body, quiet) > strings.Index(body, post) {
+		t.Fatalf("latest order: %s", body)
+	}
+	// Profile stats.
+	if _, body := call(esi, "GET", "/api/v1/users/ama", ""); !strings.Contains(body, `"posts":2`) || !strings.Contains(body, `"likesReceived":2`) {
+		t.Fatalf("stats: %s", body)
+	}
+}

@@ -289,7 +289,13 @@ func (s *Server) publicProfile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
+	stats, err := s.store.ProfileStats(r.Context(), u.ID)
+	if err != nil {
+		s.storeError(w, r, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"stats":       stats,
 		"username":    *u.Username,
 		"displayName": u.DisplayName,
 		"bio":         u.Bio,
