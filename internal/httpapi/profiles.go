@@ -215,6 +215,9 @@ func (s *Server) updateProfile(w http.ResponseWriter, r *http.Request) {
 
 // uploadAvatar takes a multipart "image" field, crops it to a 256px square and stores it.
 func (s *Server) uploadAvatar(w http.ResponseWriter, r *http.Request) {
+	if s.uploadsDisabled(w) {
+		return
+	}
 	u := currentUser(r)
 	if !s.parseMultipart(w, r, s.maxImageBytes) {
 		return

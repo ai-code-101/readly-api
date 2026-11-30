@@ -124,6 +124,9 @@ type newAudioRequest struct {
 // adminCreateAudio registers a chapter and returns where to upload its file.
 // The admin app then PUTs the file to upload.url and calls .../complete.
 func (s *Server) adminCreateAudio(w http.ResponseWriter, r *http.Request) {
+	if s.uploadsDisabled(w) {
+		return
+	}
 	bookID, ok := s.idParam(w, r)
 	if !ok {
 		return

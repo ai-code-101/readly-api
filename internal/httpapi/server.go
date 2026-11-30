@@ -33,6 +33,7 @@ type Server struct {
 	cookieSecure bool
 
 	blob           blob.Store
+	blobEphemeral  bool
 	maxAudioBytes  int64
 	publicURL      string
 	googleClientID string
@@ -57,6 +58,9 @@ type Options struct {
 	// temporary local directory.
 	Blob          blob.Store
 	MaxAudioBytes int64
+	// BlobEphemeral refuses new uploads because Blob would not survive a
+	// restart (local disk on Cloud Run without a bucket).
+	BlobEphemeral bool
 	// PublicURL is the API's public origin, used for local upload URLs.
 	// Defaults to the origin of the incoming request.
 	PublicURL string
@@ -97,6 +101,7 @@ func New(st *store.Store, opt Options) *Server {
 	}
 	return &Server{
 		blob:           opt.Blob,
+		blobEphemeral:  opt.BlobEphemeral,
 		maxAudioBytes:  opt.MaxAudioBytes,
 		publicURL:      strings.TrimRight(opt.PublicURL, "/"),
 		googleClientID: opt.GoogleClientID,
@@ -287,6 +292,14 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 // writeCodedError adds a machine-readable code the apps can react to.
 func writeCodedError(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg, "code": code})
+}
+
+// uploadsDisabled answers 503 when files could not be stored permanently.
+func (s *Server) uploadsDisabled(w http.ResponseWriter) bool {
+	if s.blobEphemeral {
+		writeError(w, http.StatusServiceUnavailable, "file storage is not configured on the server (set BLOB_BUCKET)")
+	}
+	return s.blobEphemeral
 }
 
 // apiBase is the API's public origin, for URLs handed to browsers.

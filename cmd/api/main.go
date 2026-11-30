@@ -54,6 +54,9 @@ func run(log *slog.Logger) error {
 			return err
 		}
 		log.Info("files stored locally", "dir", cfg.BlobDir)
+		if os.Getenv("K_SERVICE") != "" {
+			log.Warn("running on Cloud Run without BLOB_BUCKET: audio and picture uploads are disabled")
+		}
 	}
 	if cfg.GoogleClientID == "" {
 		log.Warn("GOOGLE_CLIENT_ID not set: Sign in with Google is disabled")
@@ -69,6 +72,7 @@ func run(log *slog.Logger) error {
 		SubscriptionPriceKES: cfg.SubscriptionPriceKES,
 		CookieSecure:         cfg.CookieSecure,
 		Blob:                 files,
+		BlobEphemeral:        cfg.BlobBucket == "" && os.Getenv("K_SERVICE") != "",
 		MaxAudioBytes:        cfg.MaxAudioBytes,
 		PublicURL:            cfg.PublicURL,
 		GoogleClientID:       cfg.GoogleClientID,
