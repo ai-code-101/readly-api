@@ -101,24 +101,7 @@ func (s *Server) googleSignIn(w http.ResponseWriter, r *http.Request) {
 		s.storeError(w, r, err)
 		return
 	}
-	token, hash, err := account.NewSessionToken()
-	if err == nil {
-		err = s.store.CreateSession(r.Context(), u.ID, hash, sessionTTL)
-	}
-	if err != nil {
-		s.storeError(w, r, err)
-		return
-	}
-	http.SetCookie(w, &http.Cookie{
-		Name: sessionCookie, Value: token, Path: "/", HttpOnly: true, Secure: s.cookieSecure,
-		SameSite: http.SameSiteLaxMode, MaxAge: int(sessionTTL.Seconds()),
-	})
-	resp, err := s.meFor(r.Context(), u)
-	if err != nil {
-		s.storeError(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
+	s.startSession(w, r, u, http.StatusOK)
 }
 
 // ---- profiles -------------------------------------------------------------------

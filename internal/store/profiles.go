@@ -92,7 +92,7 @@ func (s *Store) ListUsers(ctx context.Context, q string, page, pageSize int) ([]
 	for rows.Next() {
 		var r AdminUserRow
 		u := &r.User
-		if err := rows.Scan(&u.ID, &u.Phone, &u.Email, &u.GoogleLinked, &u.Username, &u.DisplayName, &u.Bio,
+		if err := rows.Scan(&u.ID, &u.Phone, &u.Email, &u.GoogleLinked, &u.HasPassword, &u.Username, &u.DisplayName, &u.Bio,
 			&u.AvatarKey, &u.AvatarVersion, &u.SuspendedAt, &u.CreatedAt, &u.LastLoginAt,
 			&r.Posts, &r.Comments, &r.Reports); err != nil {
 			return nil, 0, err

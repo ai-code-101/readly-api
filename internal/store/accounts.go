@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type User struct {
@@ -13,7 +14,8 @@ type User struct {
 	Phone         *string    `json:"phone"` // from the mobile network (subscribers)
 	Email         *string    `json:"email"` // from Google sign-in
 	GoogleLinked  bool       `json:"googleLinked"`
-	Username      *string    `json:"username"` // nil until the reader sets up a profile
+	HasPassword   bool       `json:"hasPassword"` // can sign in with email + password
+	Username      *string    `json:"username"`    // nil until the reader sets up a profile
 	DisplayName   string     `json:"displayName"`
 	Bio           string     `json:"bio"`
 	AvatarKey     *string    `json:"-"`
@@ -23,12 +25,12 @@ type User struct {
 	LastLoginAt   *time.Time `json:"lastLoginAt"`
 }
 
-const userCols = `u.id, u.phone, u.email, u.google_sub IS NOT NULL, u.username, u.display_name, u.bio,
+const userCols = `u.id, u.phone, u.email, u.google_sub IS NOT NULL, u.password_hash IS NOT NULL, u.username, u.display_name, u.bio,
 	u.avatar_key, coalesce(u.avatar_version, ''), u.suspended_at, u.created_at, u.last_login_at`
 
 func scanUser(row pgx.Row) (*User, error) {
 	var u User
-	err := row.Scan(&u.ID, &u.Phone, &u.Email, &u.GoogleLinked, &u.Username, &u.DisplayName, &u.Bio,
+	err := row.Scan(&u.ID, &u.Phone, &u.Email, &u.GoogleLinked, &u.HasPassword, &u.Username, &u.DisplayName, &u.Bio,
 		&u.AvatarKey, &u.AvatarVersion, &u.SuspendedAt, &u.CreatedAt, &u.LastLoginAt)
 	if err != nil {
 		return nil, notFoundIfMissing(err)
@@ -77,6 +79,20 @@ func (s *Store) SignInWithGoogle(ctx context.Context, g GoogleIdentity, linkTo s
 		switch {
 		case err == nil:
 			// Known Google account.
+		case errors.Is(err, pgx.ErrNoRows) && linkTo == "" && g.Email != "":
+			// Same verified email as an email+password account: that is this reader.
+			err := tx.QueryRow(ctx, `UPDATE users SET google_sub = $2 WHERE lower(email) = lower($1) AND google_sub IS NULL RETURNING id`,
+				g.Email, g.Subject).Scan(&existing)
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			if err := tx.QueryRow(ctx, `INSERT INTO users (google_sub, email, display_name) VALUES ($1, $2, $3) RETURNING id`,
+				g.Subject, g.Email, truncate(g.Name, 50)).Scan(&existing); err != nil {
+				return err
+			}
 		case errors.Is(err, pgx.ErrNoRows) && linkTo != "":
 			tag, err := tx.Exec(ctx, `UPDATE users SET google_sub = $2, email = $3 WHERE id = $1 AND google_sub IS NULL`,
 				linkTo, g.Subject, g.Email)
@@ -103,6 +119,65 @@ func (s *Store) SignInWithGoogle(ctx context.Context, g GoogleIdentity, linkTo s
 		return err
 	})
 	return out, err
+}
+
+var ErrEmailTaken = errors.New("email already registered")
+
+// CreatePasswordUser creates an email + password account with its username.
+// It returns ErrEmailTaken or ErrConflict (username taken).
+func (s *Store) CreatePasswordUser(ctx context.Context, email, passwordHash, username, displayName string) (*User, error) {
+	u, err := scanUser(s.pool.QueryRow(ctx, `
+		WITH u AS (
+			INSERT INTO users (email, password_hash, username, display_name, last_login_at)
+			VALUES ($1, $2, $3, $4, now()) RETURNING *)
+		SELECT `+userCols+` FROM u`, email, passwordHash, username, displayName))
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		if pgErr.ConstraintName == "users_email_idx" {
+			return nil, ErrEmailTaken
+		}
+		return nil, ErrConflict
+	}
+	return u, err
+}
+
+// PasswordLogin returns the user and stored hash for an email, or ErrNotFound.
+// hash is "" for accounts that only use Google.
+func (s *Store) PasswordLogin(ctx context.Context, email string) (*User, string, error) {
+	var hash *string
+	u, err := scanUser(s.pool.QueryRow(ctx, `SELECT `+userCols+` FROM users u WHERE lower(u.email) = lower($1)`, email))
+	if err != nil {
+		return nil, "", err
+	}
+	if err := s.pool.QueryRow(ctx, `SELECT password_hash FROM users WHERE id = $1`, u.ID).Scan(&hash); err != nil {
+		return nil, "", err
+	}
+	_, _ = s.pool.Exec(ctx, `UPDATE users SET last_login_at = now() WHERE id = $1`, u.ID)
+	if hash == nil {
+		return u, "", nil
+	}
+	return u, *hash, nil
+}
+
+func (s *Store) PasswordHash(ctx context.Context, id string) (string, error) {
+	var hash *string
+	err := s.pool.QueryRow(ctx, `SELECT password_hash FROM users WHERE id = $1`, id).Scan(&hash)
+	if err != nil {
+		return "", notFoundIfMissing(err)
+	}
+	if hash == nil {
+		return "", nil
+	}
+	return *hash, nil
+}
+
+// SetPassword sets (or changes) the user's password; email must be set for the account.
+func (s *Store) SetPassword(ctx context.Context, id, hash string) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE users SET password_hash = $2 WHERE id = $1 AND email IS NOT NULL`, id, hash)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
 }
 
 func (s *Store) GetUser(ctx context.Context, id string) (*User, error) {

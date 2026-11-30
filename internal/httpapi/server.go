@@ -38,6 +38,7 @@ type Server struct {
 	publicURL      string
 	googleClientID string
 	verifyGoogle   GoogleVerifier
+	logins         loginLimiter
 }
 
 // GoogleVerifier checks a Google ID token and returns who it belongs to.
@@ -144,6 +145,8 @@ func (s *Server) Routes() http.Handler {
 		r.Get("/plans", s.plans)
 		r.Get("/auth/config", s.authConfig)
 		r.Post("/auth/google", s.googleSignIn)
+		r.Post("/auth/signup", s.signUp)
+		r.Post("/auth/signin", s.signIn)
 		r.Post("/auth/logout", s.logout)
 		r.Get("/usernames/{name}", s.usernameAvailable)
 		r.Get("/avatars/{id}", s.serveAvatar)
@@ -153,6 +156,7 @@ func (s *Server) Routes() http.Handler {
 			r.Use(s.requireUser)
 			r.Get("/me", s.me)
 			r.Put("/me/profile", s.updateProfile)
+			r.Put("/me/password", s.changePassword)
 			r.Put("/me/avatar", s.uploadAvatar)
 			r.Delete("/me/avatar", s.deleteAvatar)
 			r.Get("/me/progress", s.listProgress)

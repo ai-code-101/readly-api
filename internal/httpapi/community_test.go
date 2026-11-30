@@ -387,3 +387,82 @@ func TestAudiobookUpload(t *testing.T) {
 		t.Fatalf("deleted chapter still served: %d", code)
 	}
 }
+
+func TestEmailPasswordAccounts(t *testing.T) {
+	_, call := newCommunityServer(t)
+	c := client(t)
+
+	// Sign-up needs a valid email, a username and an 8+ character password.
+	for _, bad := range []string{
+		`{"email":"nope","password":"longenough","username":"esi"}`,
+		`{"email":"esi@gmail.com","password":"short","username":"esi"}`,
+		`{"email":"esi@gmail.com","password":"longenough"}`,
+		`{"email":"esi@gmail.com","password":"longenough","username":"readly"}`,
+	} {
+		if code, _ := call(c, "POST", "/api/v1/auth/signup", bad); code != 400 {
+			t.Fatalf("bad sign-up %s accepted: %d", bad, code)
+		}
+	}
+	code, body := call(c, "POST", "/api/v1/auth/signup", `{"email":"Esi.Owusu@Gmail.com","password":"baobab-tree","username":"Esi_Reads","displayName":"Esi Owusu"}`)
+	if code != 201 || !strings.Contains(body, `"username":"esi_reads"`) || !strings.Contains(body, `"hasProfile":true`) ||
+		!strings.Contains(body, `"email":"esi.owusu@gmail.com"`) || !strings.Contains(body, `"hasPassword":true`) || strings.Contains(body, "baobab") {
+		t.Fatalf("sign-up: %d %s", code, body)
+	}
+	// Signed in straight away: can post.
+	if code, _ := call(c, "POST", "/api/v1/community/posts", `{"body":"Hello Readly"}`); code != 201 {
+		t.Fatalf("post after sign-up: %d", code)
+	}
+	// Email and username are unique.
+	other := client(t)
+	if code, body := call(other, "POST", "/api/v1/auth/signup", `{"email":"ESI.OWUSU@gmail.com","password":"longenough","username":"someone"}`); code != 409 || !strings.Contains(body, "email_taken") {
+		t.Fatalf("duplicate email: %d %s", code, body)
+	}
+	if code, body := call(other, "POST", "/api/v1/auth/signup", `{"email":"kwame@gmail.com","password":"longenough","username":"ESI_READS"}`); code != 409 || !strings.Contains(body, "username_taken") {
+		t.Fatalf("duplicate username: %d %s", code, body)
+	}
+
+	// Sign in.
+	fresh := client(t)
+	if code, body := call(fresh, "POST", "/api/v1/auth/signin", `{"email":"esi.owusu@gmail.com","password":"wrong-password"}`); code != 401 || !strings.Contains(body, "bad_credentials") {
+		t.Fatalf("wrong password: %d %s", code, body)
+	}
+	if code, _ := call(fresh, "POST", "/api/v1/auth/signin", `{"email":"nobody@gmail.com","password":"whatever1"}`); code != 401 {
+		t.Fatalf("unknown email: %d", code)
+	}
+	if code, body := call(fresh, "POST", "/api/v1/auth/signin", `{"email":" ESI.owusu@gmail.com ","password":"baobab-tree"}`); code != 200 || !strings.Contains(body, `"username":"esi_reads"`) {
+		t.Fatalf("sign in: %d %s", code, body)
+	}
+
+	// Change password.
+	if code, _ := call(fresh, "PUT", "/api/v1/me/password", `{"current":"nope","new":"new-password-1"}`); code != 400 {
+		t.Fatalf("change with wrong current: %d", code)
+	}
+	if code, _ := call(fresh, "PUT", "/api/v1/me/password", `{"current":"baobab-tree","new":"new-password-1"}`); code != 204 {
+		t.Fatalf("change password: %d", code)
+	}
+	if code, _ := call(client(t), "POST", "/api/v1/auth/signin", `{"email":"esi.owusu@gmail.com","password":"new-password-1"}`); code != 200 {
+		t.Fatalf("sign in with new password: %d", code)
+	}
+
+	// Google with the same verified email is the same account, not a new one.
+	g := client(t)
+	code, body = call(g, "POST", "/api/v1/auth/google", `{"credential":"google:esi-google:esi.owusu@gmail.com:Esi"}`)
+	if code != 200 || !strings.Contains(body, `"username":"esi_reads"`) || !strings.Contains(body, `"googleLinked":true`) {
+		t.Fatalf("google links to email account: %d %s", code, body)
+	}
+
+	// A Google-only account gets a helpful message on the password form.
+	signIn(t, call, "kofi-google", "Kofi")
+	if code, body := call(client(t), "POST", "/api/v1/auth/signin", `{"email":"kofi-google@example.com","password":"whatever1"}`); code != 401 || !strings.Contains(body, "use_google") {
+		t.Fatalf("google-only account: %d %s", code, body)
+	}
+
+	// Repeated failures are slowed down.
+	b := client(t)
+	for i := 0; i < 10; i++ {
+		call(b, "POST", "/api/v1/auth/signin", `{"email":"esi.owusu@gmail.com","password":"guess"}`)
+	}
+	if code, _ := call(b, "POST", "/api/v1/auth/signin", `{"email":"esi.owusu@gmail.com","password":"new-password-1"}`); code != 429 {
+		t.Fatalf("brute force not limited: %d", code)
+	}
+}
