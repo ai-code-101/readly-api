@@ -6,3 +6,4 @@
 *.dump
 *.sql.gz
 /readly.sql
+data/

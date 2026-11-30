@@ -298,9 +298,15 @@ func (s *Server) adminDeleteBook(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	keys, _ := s.store.AudioKeysForBook(r.Context(), id)
 	if err := s.store.DeleteBook(r.Context(), id); err != nil {
 		s.storeError(w, r, err)
 		return
+	}
+	for _, k := range keys {
+		if err := s.blob.Delete(r.Context(), k); err != nil {
+			s.log.Warn("delete audio file", "key", k, "err", err)
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

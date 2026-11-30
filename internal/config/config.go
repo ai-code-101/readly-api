@@ -20,6 +20,17 @@ type Config struct {
 	SubscriptionPriceKES int
 	// CookieSecure marks the session cookie Secure (set true behind HTTPS).
 	CookieSecure bool
+
+	// Audiobooks and profile pictures: a Cloud Storage bucket in production
+	// (BlobBucket), otherwise a local directory (BlobDir).
+	BlobBucket    string
+	BlobDir       string
+	MaxAudioBytes int64
+	// PublicURL is the API's public origin (only needed for local uploads
+	// behind a proxy).
+	PublicURL string
+	// GoogleClientID enables "Sign in with Google".
+	GoogleClientID string
 }
 
 func Load() (Config, error) {
@@ -38,6 +49,11 @@ func Load() (Config, error) {
 	cfg.SubscriptionHours = int(envInt("SUBSCRIPTION_HOURS", 24))
 	cfg.SubscriptionPriceKES = int(envInt("SUBSCRIPTION_PRICE_KES", 10))
 	cfg.CookieSecure = os.Getenv("COOKIE_SECURE") == "true"
+	cfg.BlobBucket = os.Getenv("BLOB_BUCKET")
+	cfg.BlobDir = env("BLOB_DIR", "data/blob")
+	cfg.MaxAudioBytes = envInt("MAX_AUDIO_MB", 1024) << 20
+	cfg.PublicURL = os.Getenv("PUBLIC_URL")
+	cfg.GoogleClientID = os.Getenv("GOOGLE_CLIENT_ID")
 	return cfg, nil
 }
 

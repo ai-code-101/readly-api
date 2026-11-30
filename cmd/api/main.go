@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ai-code-101/readly-api/internal/blob"
 	"github.com/ai-code-101/readly-api/internal/config"
 	"github.com/ai-code-101/readly-api/internal/db"
 	"github.com/ai-code-101/readly-api/internal/httpapi"
@@ -42,6 +43,22 @@ func run(log *slog.Logger) error {
 		return err
 	}
 
+	var files blob.Store
+	if cfg.BlobBucket != "" {
+		if files, err = blob.NewGCS(ctx, cfg.BlobBucket); err != nil {
+			return err
+		}
+		log.Info("files stored in Cloud Storage", "bucket", cfg.BlobBucket)
+	} else {
+		if files, err = blob.NewLocal(cfg.BlobDir); err != nil {
+			return err
+		}
+		log.Info("files stored locally", "dir", cfg.BlobDir)
+	}
+	if cfg.GoogleClientID == "" {
+		log.Warn("GOOGLE_CLIENT_ID not set: Sign in with Google is disabled")
+	}
+
 	api := httpapi.New(store.New(pool), httpapi.Options{
 		AdminToken:           cfg.AdminToken,
 		AllowedOrigins:       cfg.AllowedOrigins,
@@ -51,6 +68,10 @@ func run(log *slog.Logger) error {
 		SubscriptionHours:    cfg.SubscriptionHours,
 		SubscriptionPriceKES: cfg.SubscriptionPriceKES,
 		CookieSecure:         cfg.CookieSecure,
+		Blob:                 files,
+		MaxAudioBytes:        cfg.MaxAudioBytes,
+		PublicURL:            cfg.PublicURL,
+		GoogleClientID:       cfg.GoogleClientID,
 	})
 	srv := &http.Server{
 		Addr:              cfg.Addr,

@@ -53,6 +53,7 @@ func parseBookFilter(r *http.Request) store.BookFilter {
 		Trending:     flag("trending"),
 		StaffPick:    flag("staffPick"),
 		Free:         flag("free"),
+		Audio:        flag("audio"),
 		Page:         atoi("page"),
 		PageSize:     atoi("pageSize"),
 	}

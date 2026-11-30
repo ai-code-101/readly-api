@@ -56,3 +56,27 @@ func Thumbnail(data []byte, maxWidth int) ([]byte, error) {
 	}
 	return out.Bytes(), nil
 }
+
+// Square centre-crops data to a square and scales it to size×size JPEG
+// (profile pictures).
+func Square(data []byte, size int) ([]byte, error) {
+	src, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, ErrUnsupported
+	}
+	b := src.Bounds()
+	side := min(b.Dx(), b.Dy())
+	if side < 1 {
+		return nil, ErrUnsupported
+	}
+	crop := image.Rect(b.Min.X+(b.Dx()-side)/2, b.Min.Y+(b.Dy()-side)/2, 0, 0)
+	crop.Max = crop.Min.Add(image.Pt(side, side))
+	dst := image.NewRGBA(image.Rect(0, 0, size, size))
+	draw.Draw(dst, dst.Bounds(), image.White, image.Point{}, draw.Src)
+	draw.CatmullRom.Scale(dst, dst.Bounds(), src, crop, draw.Over, nil)
+	var out bytes.Buffer
+	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: 88}); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}

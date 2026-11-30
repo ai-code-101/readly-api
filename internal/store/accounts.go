@@ -9,10 +9,31 @@ import (
 )
 
 type User struct {
-	ID          string     `json:"id"`
-	Phone       string     `json:"phone"`
-	CreatedAt   time.Time  `json:"createdAt"`
-	LastLoginAt *time.Time `json:"lastLoginAt"`
+	ID            string     `json:"id"`
+	Phone         *string    `json:"phone"` // from the mobile network (subscribers)
+	Email         *string    `json:"email"` // from Google sign-in
+	GoogleLinked  bool       `json:"googleLinked"`
+	Username      *string    `json:"username"` // nil until the reader sets up a profile
+	DisplayName   string     `json:"displayName"`
+	Bio           string     `json:"bio"`
+	AvatarKey     *string    `json:"-"`
+	AvatarVersion string     `json:"-"`
+	SuspendedAt   *time.Time `json:"suspendedAt"`
+	CreatedAt     time.Time  `json:"createdAt"`
+	LastLoginAt   *time.Time `json:"lastLoginAt"`
+}
+
+const userCols = `u.id, u.phone, u.email, u.google_sub IS NOT NULL, u.username, u.display_name, u.bio,
+	u.avatar_key, coalesce(u.avatar_version, ''), u.suspended_at, u.created_at, u.last_login_at`
+
+func scanUser(row pgx.Row) (*User, error) {
+	var u User
+	err := row.Scan(&u.ID, &u.Phone, &u.Email, &u.GoogleLinked, &u.Username, &u.DisplayName, &u.Bio,
+		&u.AvatarKey, &u.AvatarVersion, &u.SuspendedAt, &u.CreatedAt, &u.LastLoginAt)
+	if err != nil {
+		return nil, notFoundIfMissing(err)
+	}
+	return &u, nil
 }
 
 type Subscription struct {
@@ -30,13 +51,74 @@ type Subscription struct {
 
 // UpsertUser returns the user for phone, creating it on first login, and stamps last_login_at.
 func (s *Store) UpsertUser(ctx context.Context, phone string) (*User, error) {
-	var u User
-	err := s.pool.QueryRow(ctx, `
-		INSERT INTO users (phone, last_login_at) VALUES ($1, now())
-		ON CONFLICT (phone) DO UPDATE SET last_login_at = now()
-		RETURNING id, phone, created_at, last_login_at`, phone,
-	).Scan(&u.ID, &u.Phone, &u.CreatedAt, &u.LastLoginAt)
-	return &u, err
+	return scanUser(s.pool.QueryRow(ctx, `
+		WITH u AS (
+			INSERT INTO users (phone, last_login_at) VALUES ($1, now())
+			ON CONFLICT (phone) DO UPDATE SET last_login_at = now()
+			RETURNING *)
+		SELECT `+userCols+` FROM u`, phone))
+}
+
+// GoogleIdentity is what a verified Google ID token tells us about the reader.
+type GoogleIdentity struct {
+	Subject string
+	Email   string
+	Name    string
+}
+
+// SignInWithGoogle returns the user for a Google account, creating it on first
+// sign-in. If linkTo is a signed-in user without a Google account (e.g. a
+// subscriber known by phone number), the Google account is attached to them.
+func (s *Store) SignInWithGoogle(ctx context.Context, g GoogleIdentity, linkTo string) (*User, error) {
+	var out *User
+	err := s.inTx(ctx, func(tx pgx.Tx) error {
+		var existing string
+		err := tx.QueryRow(ctx, `SELECT id FROM users WHERE google_sub = $1`, g.Subject).Scan(&existing)
+		switch {
+		case err == nil:
+			// Known Google account.
+		case errors.Is(err, pgx.ErrNoRows) && linkTo != "":
+			tag, err := tx.Exec(ctx, `UPDATE users SET google_sub = $2, email = $3 WHERE id = $1 AND google_sub IS NULL`,
+				linkTo, g.Subject, g.Email)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 1 {
+				existing = linkTo
+				break
+			}
+			fallthrough
+		case errors.Is(err, pgx.ErrNoRows):
+			if err := tx.QueryRow(ctx, `INSERT INTO users (google_sub, email, display_name) VALUES ($1, $2, $3) RETURNING id`,
+				g.Subject, g.Email, truncate(g.Name, 50)).Scan(&existing); err != nil {
+				return err
+			}
+		default:
+			return err
+		}
+		u, err := scanUser(tx.QueryRow(ctx, `
+			WITH u AS (UPDATE users SET last_login_at = now(), email = coalesce(nullif($2, ''), email) WHERE id = $1 RETURNING *)
+			SELECT `+userCols+` FROM u`, existing, g.Email))
+		out = u
+		return err
+	})
+	return out, err
+}
+
+func (s *Store) GetUser(ctx context.Context, id string) (*User, error) {
+	return scanUser(s.pool.QueryRow(ctx, `SELECT `+userCols+` FROM users u WHERE u.id = $1`, id))
+}
+
+func (s *Store) UserByUsername(ctx context.Context, username string) (*User, error) {
+	return scanUser(s.pool.QueryRow(ctx, `SELECT `+userCols+` FROM users u WHERE lower(u.username) = lower($1)`, username))
+}
+
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) > n {
+		return string(r[:n])
+	}
+	return s
 }
 
 func (s *Store) CreateSession(ctx context.Context, userID, tokenHash string, ttl time.Duration) error {
@@ -48,17 +130,11 @@ func (s *Store) CreateSession(ctx context.Context, userID, tokenHash string, ttl
 
 // UserBySession resolves a session token hash to its user and refreshes last_seen_at.
 func (s *Store) UserBySession(ctx context.Context, tokenHash string) (*User, error) {
-	var u User
-	err := s.pool.QueryRow(ctx, `
+	return scanUser(s.pool.QueryRow(ctx, `
 		UPDATE sessions SET last_seen_at = now()
 		FROM users u
 		WHERE sessions.token_hash = $1 AND sessions.expires_at > now() AND u.id = sessions.user_id
-		RETURNING u.id, u.phone, u.created_at, u.last_login_at`, tokenHash,
-	).Scan(&u.ID, &u.Phone, &u.CreatedAt, &u.LastLoginAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	return &u, err
+		RETURNING `+userCols, tokenHash))
 }
 
 func (s *Store) DeleteSession(ctx context.Context, tokenHash string) error {
@@ -100,7 +176,7 @@ func (s *Store) AddSubscription(ctx context.Context, userID, plan string, amount
 // SubscriberRow is one line of the admin "subscribers" list.
 type SubscriberRow struct {
 	UserID             string     `json:"userId"`
-	Phone              string     `json:"phone"`
+	Phone              *string    `json:"phone"`
 	JoinedAt           time.Time  `json:"joinedAt"`
 	LastLoginAt        *time.Time `json:"lastLoginAt"`
 	PeriodStartsAt     time.Time  `json:"periodStartsAt"`

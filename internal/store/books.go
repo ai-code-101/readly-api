@@ -38,6 +38,8 @@ type Book struct {
 	OpenCount      int64        `json:"openCount"`
 	HasEPUB        bool         `json:"hasEpub"`
 	EPUBSize       int64        `json:"epubSize"`
+	AudioTracks    int          `json:"audioTracks"`  // ready audiobook chapters
+	AudioSeconds   int          `json:"audioSeconds"` // total listening time
 	CoverVersion   string       `json:"-"`
 	PublishedAt    *time.Time   `json:"publishedAt"`
 	CreatedAt      time.Time    `json:"createdAt"`
@@ -101,11 +103,16 @@ SELECT b.id, b.title, b.slug, b.author, b.synopsis, b.language, b.genre_tag,
        b.status, b.open_count,
        b.epub_file_id IS NOT NULL, coalesce(ef.size_bytes, 0),
        coalesce(left(cf.sha256, 12), ''),
+       coalesce(au.n, 0), coalesce(au.secs, 0),
        b.published_at, b.created_at, b.updated_at
 FROM books b
 LEFT JOIN categories c ON c.id = b.category_id
 LEFT JOIN files ef ON ef.id = b.epub_file_id
-LEFT JOIN files cf ON cf.id = b.cover_file_id`
+LEFT JOIN files cf ON cf.id = b.cover_file_id
+LEFT JOIN LATERAL (
+    SELECT count(*)::int AS n, sum(duration_seconds)::int AS secs
+    FROM audio_tracks WHERE book_id = b.id AND status = 'ready'
+) au ON true`
 
 func scanBook(row pgx.Row) (*Book, error) {
 	var b Book
@@ -116,6 +123,7 @@ func scanBook(row pgx.Row) (*Book, error) {
 		&b.IsFree, &b.IsTrending, &b.TrendingOn, &b.IsStaffPick, &b.IsBookOfTheDay,
 		&b.Status, &b.OpenCount,
 		&b.HasEPUB, &b.EPUBSize, &b.CoverVersion,
+		&b.AudioTracks, &b.AudioSeconds,
 		&b.PublishedAt, &b.CreatedAt, &b.UpdatedAt)
 	if err != nil {
 		return nil, notFoundIfMissing(err)
@@ -146,6 +154,7 @@ type BookFilter struct {
 	Trending      bool
 	StaffPick     bool
 	Free          bool
+	Audio         bool // only books with an audiobook
 	IncludeDrafts bool
 	Status        string // optional exact status filter (admin only)
 	Page          int
@@ -189,6 +198,9 @@ func (s *Store) ListBooks(ctx context.Context, f BookFilter) ([]Book, int, error
 	}
 	if f.Free {
 		where = append(where, "b.is_free")
+	}
+	if f.Audio {
+		where = append(where, "EXISTS (SELECT 1 FROM audio_tracks a WHERE a.book_id = b.id AND a.status = 'ready')")
 	}
 	whereSQL := ""
 	if len(where) > 0 {

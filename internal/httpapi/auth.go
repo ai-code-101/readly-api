@@ -43,7 +43,7 @@ func (s *Server) plans(w http.ResponseWriter, _ *http.Request) {
 }
 
 type meResponse struct {
-	User         *store.User         `json:"user"`
+	User         userView            `json:"user"`
 	Subscription *store.Subscription `json:"subscription"` // the active one, or null
 	Subscribed   bool                `json:"subscribed"`
 }
@@ -51,12 +51,12 @@ type meResponse struct {
 func (s *Server) meFor(ctx context.Context, u *store.User) (meResponse, error) {
 	sub, err := s.store.ActiveSubscription(ctx, u.ID)
 	if errors.Is(err, store.ErrNotFound) {
-		return meResponse{User: u}, nil
+		return meResponse{User: viewUser(u)}, nil
 	}
 	if err != nil {
 		return meResponse{}, err
 	}
-	return meResponse{User: u, Subscription: sub, Subscribed: true}, nil
+	return meResponse{User: viewUser(u), Subscription: sub, Subscribed: true}, nil
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
@@ -85,12 +85,12 @@ func (s *Server) requireUser(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := sessionToken(r)
 		if token == "" {
-			writeError(w, http.StatusUnauthorized, "not signed in")
+			writeCodedError(w, http.StatusUnauthorized, "signin_required", "please sign in")
 			return
 		}
 		u, err := s.store.UserBySession(r.Context(), account.HashToken(token))
 		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusUnauthorized, "session expired, please sign in again")
+			writeCodedError(w, http.StatusUnauthorized, "signin_required", "session expired, please sign in again")
 			return
 		} else if err != nil {
 			s.storeError(w, r, err)
@@ -100,7 +100,43 @@ func (s *Server) requireUser(next http.Handler) http.Handler {
 	})
 }
 
+// optionalUser identifies the reader when they are signed in, without requiring it.
+func (s *Server) optionalUser(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if token := sessionToken(r); token != "" {
+			if u, err := s.store.UserBySession(r.Context(), account.HashToken(token)); err == nil {
+				r = r.WithContext(context.WithValue(r.Context(), ctxKey{}, u))
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// requireProfile lets only readers with a community profile (a username) who
+// are not suspended through. Use after requireUser.
+func (s *Server) requireProfile(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u := currentUser(r)
+		switch {
+		case u.Username == nil:
+			writeCodedError(w, http.StatusForbidden, "profile_required", "create a profile to join the community")
+		case u.SuspendedAt != nil:
+			writeCodedError(w, http.StatusForbidden, "suspended", "your account has been suspended from the community")
+		default:
+			next.ServeHTTP(w, r)
+		}
+	})
+}
+
 func currentUser(r *http.Request) *store.User { return r.Context().Value(ctxKey{}).(*store.User) }
+
+// viewerID is the signed-in user's id, or "".
+func viewerID(r *http.Request) string {
+	if u, ok := r.Context().Value(ctxKey{}).(*store.User); ok {
+		return u.ID
+	}
+	return ""
+}
 
 func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 	resp, err := s.meFor(r.Context(), currentUser(r))

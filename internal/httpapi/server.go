@@ -2,11 +2,13 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"github.com/ai-code-101/readly-api/internal/blob"
 	"github.com/ai-code-101/readly-api/internal/store"
 )
 
@@ -28,7 +31,16 @@ type Server struct {
 	subHours     int
 	subPriceKES  int
 	cookieSecure bool
+
+	blob           blob.Store
+	maxAudioBytes  int64
+	publicURL      string
+	googleClientID string
+	verifyGoogle   GoogleVerifier
 }
+
+// GoogleVerifier checks a Google ID token and returns who it belongs to.
+type GoogleVerifier func(ctx context.Context, idToken string) (*store.GoogleIdentity, error)
 
 type Options struct {
 	AdminToken     string
@@ -40,6 +52,18 @@ type Options struct {
 	SubscriptionHours    int
 	SubscriptionPriceKES int
 	CookieSecure         bool
+
+	// Blob holds audiobook chapters and profile pictures. Defaults to a
+	// temporary local directory.
+	Blob          blob.Store
+	MaxAudioBytes int64
+	// PublicURL is the API's public origin, used for local upload URLs.
+	// Defaults to the origin of the incoming request.
+	PublicURL string
+	// GoogleClientID enables "Sign in with Google". VerifyGoogle overrides
+	// token verification (tests).
+	GoogleClientID string
+	VerifyGoogle   GoogleVerifier
 }
 
 func New(st *store.Store, opt Options) *Server {
@@ -56,7 +80,27 @@ func New(st *store.Store, opt Options) *Server {
 	if opt.SubscriptionPriceKES <= 0 {
 		opt.SubscriptionPriceKES = 10
 	}
+	if opt.Blob == nil {
+		dir, err := os.MkdirTemp("", "readly-blob-")
+		if err != nil {
+			panic(err)
+		}
+		if opt.Blob, err = blob.NewLocal(dir); err != nil {
+			panic(err)
+		}
+	}
+	if opt.MaxAudioBytes <= 0 {
+		opt.MaxAudioBytes = 1 << 30
+	}
+	if opt.VerifyGoogle == nil && opt.GoogleClientID != "" {
+		opt.VerifyGoogle = googleIDTokenVerifier(opt.GoogleClientID)
+	}
 	return &Server{
+		blob:           opt.Blob,
+		maxAudioBytes:  opt.MaxAudioBytes,
+		publicURL:      strings.TrimRight(opt.PublicURL, "/"),
+		googleClientID: opt.GoogleClientID,
+		verifyGoogle:   opt.VerifyGoogle,
 		subHours:       opt.SubscriptionHours,
 		subPriceKES:    opt.SubscriptionPriceKES,
 		cookieSecure:   opt.CookieSecure,
@@ -88,15 +132,48 @@ func (s *Server) Routes() http.Handler {
 		r.Get("/books/{slug}/related", s.relatedBooks)
 		r.Get("/books/{slug}/cover", s.bookCover)
 		r.Get("/books/{slug}/epub", s.bookEPUB)
+		r.Get("/books/{slug}/audio", s.listBookAudio)
+		r.Get("/books/{slug}/audio/{id}", s.streamBookAudio)
+		r.Put("/uploads/{token}", s.acceptLocalUpload)
 
 		r.Get("/plans", s.plans)
+		r.Get("/auth/config", s.authConfig)
+		r.Post("/auth/google", s.googleSignIn)
 		r.Post("/auth/logout", s.logout)
+		r.Get("/usernames/{name}", s.usernameAvailable)
+		r.Get("/avatars/{id}", s.serveAvatar)
+		r.Get("/users/{username}", s.publicProfile)
+
 		r.Group(func(r chi.Router) {
 			r.Use(s.requireUser)
 			r.Get("/me", s.me)
+			r.Put("/me/profile", s.updateProfile)
+			r.Put("/me/avatar", s.uploadAvatar)
+			r.Delete("/me/avatar", s.deleteAvatar)
 			r.Get("/me/progress", s.listProgress)
 			r.Get("/me/progress/{slug}", s.getProgress)
 			r.Put("/me/progress/{slug}", s.putProgress)
+		})
+
+		r.Route("/community", func(r chi.Router) {
+			r.Group(func(r chi.Router) {
+				r.Use(s.optionalUser)
+				r.Get("/posts", s.listPosts)
+				r.Get("/posts/{id}", s.getPost)
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(s.requireUser, s.requireProfile)
+				r.Post("/posts", s.createPost)
+				r.Put("/posts/{id}", s.updatePost)
+				r.Delete("/posts/{id}", s.deletePost)
+				r.Post("/posts/{id}/comments", s.createComment)
+				r.Delete("/comments/{id}", s.deleteComment)
+				r.Put("/posts/{id}/like", s.likePost)
+				r.Delete("/posts/{id}/like", s.unlikePost)
+				r.Put("/comments/{id}/like", s.likeComment)
+				r.Delete("/comments/{id}/like", s.unlikeComment)
+				r.Post("/reports", s.createReport)
+			})
 		})
 
 		r.Route("/admin", func(r chi.Router) {
@@ -123,6 +200,24 @@ func (s *Server) Routes() http.Handler {
 			r.Put("/books/{id}/cover", s.adminReplaceCover)
 			r.Get("/books/{id}/cover", s.adminBookCover)
 			r.Get("/books/{id}/epub", s.adminBookEPUB)
+
+			r.Get("/books/{id}/audio", s.adminListAudio)
+			r.Post("/books/{id}/audio", s.adminCreateAudio)
+			r.Put("/books/{id}/audio/order", s.adminReorderAudio)
+			r.Post("/audio/{id}/complete", s.adminCompleteAudio)
+			r.Put("/audio/{id}", s.adminUpdateAudio)
+			r.Delete("/audio/{id}", s.adminDeleteAudio)
+			r.Get("/audio/{id}/file", s.adminAudioFile)
+
+			r.Get("/community/stats", s.adminCommunityStats)
+			r.Get("/community/reports", s.adminReports)
+			r.Post("/community/reports/resolve", s.adminResolveReports)
+			r.Get("/community/posts", s.adminListPosts)
+			r.Get("/community/posts/{id}", s.adminGetPost)
+			r.Put("/community/posts/{id}/status", s.adminSetPostStatus)
+			r.Put("/community/comments/{id}/status", s.adminSetCommentStatus)
+			r.Get("/users", s.adminListUsers)
+			r.Put("/users/{id}/suspension", s.adminSetSuspension)
 		})
 	})
 	return r
@@ -189,6 +284,23 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
+// writeCodedError adds a machine-readable code the apps can react to.
+func writeCodedError(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg, "code": code})
+}
+
+// apiBase is the API's public origin, for URLs handed to browsers.
+func (s *Server) apiBase(r *http.Request) string {
+	if s.publicURL != "" {
+		return s.publicURL
+	}
+	scheme := "http"
+	if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
+		scheme = "https"
+	}
+	return scheme + "://" + r.Host
+}
+
 // storeError writes the HTTP response for a store-layer error.
 func (s *Server) storeError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
@@ -198,6 +310,8 @@ func (s *Server) storeError(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, http.StatusConflict, "already exists")
 	case errors.Is(err, store.ErrInvalidCategory):
 		writeError(w, http.StatusBadRequest, "category does not exist")
+	case errors.Is(err, store.ErrInvalidOrder):
+		writeError(w, http.StatusBadRequest, err.Error())
 	default:
 		s.log.Error("internal error", "path", r.URL.Path, "err", err)
 		writeError(w, http.StatusInternalServerError, "internal server error")
