@@ -429,6 +429,13 @@ func (s *Server) adminSetPostStatus(w http.ResponseWriter, r *http.Request) {
 		s.storeError(w, r, err)
 		return
 	}
+	// Hiding or deleting settles any open reports about it.
+	if status != "visible" {
+		if err := s.store.ResolveReports(r.Context(), "post", id, "actioned"); err != nil {
+			s.storeError(w, r, err)
+			return
+		}
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -444,6 +451,13 @@ func (s *Server) adminSetCommentStatus(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.SetCommentStatus(r.Context(), id, status); err != nil {
 		s.storeError(w, r, err)
 		return
+	}
+	// Hiding or deleting settles any open reports about it.
+	if status != "visible" {
+		if err := s.store.ResolveReports(r.Context(), "comment", id, "actioned"); err != nil {
+			s.storeError(w, r, err)
+			return
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

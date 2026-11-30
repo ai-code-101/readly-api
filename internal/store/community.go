@@ -375,7 +375,7 @@ func (s *Store) ListReported(ctx context.Context, status string) ([]ReportedItem
 	rows, err := s.pool.Query(ctx, `
 		SELECT r.target_type, r.target_id::text,
 		       coalesce(p.id, c.post_id)::text, coalesce(p.body, c.body), coalesce(p.status, c.status),
-		       u.id::text, coalesce(u.username, ''), u.display_name,
+		       u.id::text, coalesce(u.username, ''), u.display_name, coalesce(u.avatar_version, ''),
 		       count(*)::int, array_remove(array_agg(DISTINCT nullif(r.reason, '')), NULL),
 		       min(r.created_at), max(r.created_at)
 		FROM reports r
@@ -383,7 +383,7 @@ func (s *Store) ListReported(ctx context.Context, status string) ([]ReportedItem
 		LEFT JOIN comments c ON r.target_type = 'comment' AND c.id = r.target_id
 		JOIN users u ON u.id = coalesce(p.user_id, c.user_id)
 		WHERE r.status = $1
-		GROUP BY 1, 2, 3, 4, 5, 6, 7, 8
+		GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9
 		ORDER BY count(*) DESC, max(r.created_at) DESC
 		LIMIT 200`, status)
 	if err != nil {
@@ -394,7 +394,7 @@ func (s *Store) ListReported(ctx context.Context, status string) ([]ReportedItem
 	for rows.Next() {
 		var it ReportedItem
 		if err := rows.Scan(&it.TargetType, &it.TargetID, &it.PostID, &it.Body, &it.Status,
-			&it.AuthorID, &it.Author.Username, &it.Author.DisplayName,
+			&it.AuthorID, &it.Author.Username, &it.Author.DisplayName, &it.Author.AvatarVersion,
 			&it.Reports, &it.Reasons, &it.FirstReport, &it.LastReport); err != nil {
 			return nil, err
 		}
